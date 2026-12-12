@@ -40,6 +40,7 @@ class Figure2RegressionTests(unittest.TestCase):
             n_samples_stft=128,
             n_aperture_channels=50,
             threshold_multiplier=0.8,
+            stft_mode="fig2-legacy",
             verbose=False,
         ).denoise(
             input_data,

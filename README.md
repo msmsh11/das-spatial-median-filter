@@ -22,7 +22,7 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-The test reads `tests/data/fig2_fk_filtered.h5`, applies the filter with the Figure 2 settings (`n_samples_stft=128`, `n_aperture_channels=50`, and `threshold_multiplier=0.8`), and compares the result with `tests/data/fig2_spatial_median_reference.h5`. It checks that both files load correctly and that the reproduced waveform agrees numerically with the reference.
+The test reads `tests/data/fig2_fk_filtered.h5`, applies the filter with the Figure 2 settings (`n_samples_stft=128`, `n_aperture_channels=50`, and `threshold_multiplier=0.8`), and compares the result with `tests/data/fig2_spatial_median_reference.h5`. The test uses `stft_mode="fig2-legacy"` and checks the complete waveform against the unchanged relative L2 tolerance (0.001). It does not render the figure.
 
 GitHub Actions runs the same test on each push and pull request.
 
@@ -31,6 +31,14 @@ GitHub Actions runs the same test on each push and pull request.
 ```bash
 python spatial_median_denoiser.py INPUT.h5 OUTPUT.h5 --aperture 50 --threshold 0.8
 ```
+
+To reproduce the bundled waveform without changing either bundled file:
+
+```bash
+python spatial_median_denoiser.py tests/data/fig2_fk_filtered.h5 reproduced.h5 --stft-mode fig2-legacy
+```
+
+The legacy mode uses the historical symmetric Hann window, padding only at the end, and custom overlap-add. It can amplify the first few samples after spectral amplitudes are replaced, so keep it for reproducing the bundled reference. The default `reflected` mode retains the existing SciPy STFT with even reflection. The selected mode is recorded as `TFDenoiser_STFT_Mode` in new HDF5 outputs.
 
 The filter accepts channel-by-time DAS arrays. The HDF5 interface reads and writes `Acquisition/Raw[0]/RawData`; see `spatial_median_denoiser.py` for implementation details.
 

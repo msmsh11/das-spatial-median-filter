@@ -25,7 +25,11 @@ class DASDenoiser:
         threshold_multiplier: float = 0.8,
         use_start_times: bool = False,
         verbose: bool = True,
+        stft_mode: str = "reflected",
     ) -> None:
+        if stft_mode not in ("reflected", "fig2-legacy"):
+            raise ValueError(f"Unsupported STFT mode: {stft_mode}")
+        self.stft_mode = stft_mode
         self.n_samples_stft = n_samples_stft
         self.n_aperture_channels = n_aperture_channels
         self.threshold_multiplier = threshold_multiplier
@@ -70,6 +74,34 @@ class DASDenoiser:
             )
         return filtered_data
 
+    @staticmethod
+    def _legacy_stft(trace: np.ndarray, window: np.ndarray, hop: int) -> np.ndarray:
+        nperseg = len(window)
+        pad_end = (nperseg - len(trace)) % hop
+        if pad_end:
+            trace = np.pad(trace, (0, pad_end))
+        n_frames = 1 + (len(trace) - nperseg) // hop
+        indices = np.arange(nperseg)[:, None] + np.arange(n_frames) * hop
+        return np.fft.rfft(trace[indices] * window[:, None], axis=0)
+
+    @staticmethod
+    def _legacy_istft(
+        spectrum: np.ndarray, window: np.ndarray, hop: int, n_samples: int
+    ) -> np.ndarray:
+        nperseg = len(window)
+        frames = np.fft.irfft(spectrum, n=nperseg, axis=0).real * window[:, None]
+        length = nperseg + (spectrum.shape[1] - 1) * hop
+        out = np.zeros(length, dtype=np.float32)
+        window_sum = np.zeros_like(out)
+        window_sq = window**2
+        for i in range(spectrum.shape[1]):
+            sl = slice(i * hop, i * hop + nperseg)
+            out[sl] += frames[:, i]
+            window_sum[sl] += window_sq
+        valid = window_sum > 1e-10
+        out[valid] /= window_sum[valid]
+        return out[:n_samples]
+
     def _process_block(
         self,
         block_data: np.ndarray,
@@ -79,13 +111,23 @@ class DASDenoiser:
         start_times: np.ndarray | None,
     ) -> np.ndarray:
         n_ch, n_samp = block_data.shape
-        stfts = [
-            stft(
-                block_data[i], fs=fs, window="hann", nperseg=nperseg,
-                noverlap=noverlap, boundary="even", padded=True,
-            )[2]
-            for i in range(n_ch)
-        ]
+        legacy = self.stft_mode == "fig2-legacy"
+        if legacy:
+            # Historical Figure 2 path: symmetric Hann, right padding only.
+            window = np.hanning(nperseg).astype(np.float32)
+            hop = nperseg - noverlap
+            stfts = [
+                self._legacy_stft(trace.astype(np.float32, copy=False), window, hop)
+                for trace in block_data
+            ]
+        else:
+            stfts = [
+                stft(
+                    block_data[i], fs=fs, window="hann", nperseg=nperseg,
+                    noverlap=noverlap, boundary="even", padded=True,
+                )[2]
+                for i in range(n_ch)
+            ]
         stft_array = np.stack(stfts, axis=0)
         amplitudes = np.abs(stft_array)
         phases = np.angle(stft_array)
@@ -98,10 +140,13 @@ class DASDenoiser:
                 start_times = np.full(n_ch, start_times)
             else:
                 start_times = np.asarray(start_times)
-            _, frame_times, _ = stft(
-                block_data[0], fs=fs, window="hann", nperseg=nperseg,
-                noverlap=noverlap, boundary="even", padded=True,
-            )
+            if legacy:
+                frame_times = np.arange(stft_array.shape[2]) * hop / fs
+            else:
+                _, frame_times, _ = stft(
+                    block_data[0], fs=fs, window="hann", nperseg=nperseg,
+                    noverlap=noverlap, boundary="even", padded=True,
+                )
             for i in range(n_ch):
                 start_frame = np.searchsorted(frame_times, start_times[i], side="left")
                 mask[i, :, :start_frame] = False
@@ -112,10 +157,15 @@ class DASDenoiser:
 
         filtered_block = np.zeros_like(block_data)
         for i in range(n_ch):
-            _, reconstructed = istft(
-                amplitudes[i] * np.exp(1j * phases[i]), fs=fs, window="hann",
-                nperseg=nperseg, noverlap=noverlap, boundary=True, time_axis=-1,
-            )
+            if legacy:
+                reconstructed = self._legacy_istft(
+                    amplitudes[i] * np.exp(1j * phases[i]), window, hop, n_samp
+                )
+            else:
+                _, reconstructed = istft(
+                    amplitudes[i] * np.exp(1j * phases[i]), fs=fs, window="hann",
+                    nperseg=nperseg, noverlap=noverlap, boundary=True, time_axis=-1,
+                )
             filtered_block[i] = reconstructed[:n_samp]
         return filtered_block
 
@@ -130,7 +180,7 @@ def read_waveform(path: Path) -> tuple[np.ndarray, float, dict]:
 
 
 def write_waveform(path: Path, data: np.ndarray, fs: float, attrs: dict,
-                   aperture: int, threshold: float) -> None:
+                   aperture: int, threshold: float, stft_mode: str = "reflected") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as h5:
         group = h5.create_group("/Acquisition/Raw[0]")
@@ -145,6 +195,7 @@ def write_waveform(path: Path, data: np.ndarray, fs: float, attrs: dict,
         group.attrs["TFDenoiser_STFT_Samples"] = 128
         group.attrs["TFDenoiser_Aperture_Channels"] = aperture
         group.attrs["TFDenoiser_Threshold_Multiplier"] = threshold
+        group.attrs["TFDenoiser_STFT_Mode"] = stft_mode
         h5["/Acquisition"].attrs["SpatialSamplingInterval"] = attrs.get(
             "EffectiveDx", np.nan
         )
@@ -157,6 +208,10 @@ def main() -> None:
     parser.add_argument("--aperture", type=int, default=50,
                         help="Half-width in channels; release metadata records 50")
     parser.add_argument("--threshold", type=float, default=0.8)
+    parser.add_argument(
+        "--stft-mode", choices=("reflected", "fig2-legacy"), default="reflected",
+        help="Use fig2-legacy to reproduce the bundled Figure 2 waveform only.",
+    )
     args = parser.parse_args()
 
     data, fs, attrs = read_waveform(args.input_h5)
@@ -164,10 +219,14 @@ def main() -> None:
         n_samples_stft=128,
         n_aperture_channels=args.aperture,
         threshold_multiplier=args.threshold,
+        stft_mode=args.stft_mode,
         verbose=True,
     )
     result = denoiser.denoise(data, sampling_frequency=fs, block_size=500)
-    write_waveform(args.output_h5, result, fs, attrs, args.aperture, args.threshold)
+    write_waveform(
+        args.output_h5, result, fs, attrs,
+        denoiser.n_aperture_channels, args.threshold, args.stft_mode,
+    )
 
 
 if __name__ == "__main__":
